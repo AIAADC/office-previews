@@ -1,0 +1,76 @@
+name: Convert New Office Files to Preview PDFs
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Optional single AIAADC repo name (leave empty to scan all)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "30 19 * * 0"
+
+permissions:
+  contents: write
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LibreOffice & PyMuPDF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libreoffice-impress libreoffice-writer fonts-noto-cjk
+          python3 -m pip install --no-cache-dir pymupdf
+      - name: Scan index & convert missing PPT/Word files
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, urllib.request, fitz
+
+          idx_url = "https://raw.githubusercontent.com/AIAADC/aiaadc-resource-site/main/data/files-index.json"
+          idx = json.loads(urllib.request.urlopen(idx_url, timeout=30).read().decode("utf-8"))
+          files = idx.get("files", idx) if isinstance(idx, dict) else idx
+          only_repo = os.environ.get("INPUT_REPO", "").strip()
+          os.makedirs("pdfs", exist_ok=True)
+          os.makedirs("/tmp/lo-work", exist_ok=True)
+          added = 0
+          for f in files:
+              ext = str(f.get("ext", "")).lower().lstrip(".")
+              if ext not in ("ppt", "pptx", "doc", "docx"):
+                  continue
+              if only_repo and f.get("repo") != only_repo:
+                  continue
+              key = f"{f['repo']}::{f['path']}"
+              h = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+              out_pdf = f"pdfs/{h}.pdf"
+              if os.path.exists(out_pdf) and os.path.getsize(out_pdf) > 512:
+                  continue
+              raw_url = f.get("rawUrl", "")
+              if not raw_url.startswith("https://"):
+                  continue
+              tmp_in = f"/tmp/lo-work/in.{ext}"
+              tmp_pdf = "/tmp/lo-work/in.pdf"
+              for p in (tmp_in, tmp_pdf):
+                  if os.path.exists(p): os.remove(p)
+              try:
+                  urllib.request.urlretrieve(raw_url, tmp_in)
+                  subprocess.run(["soffice", "--headless", "--convert-to", "pdf", "--outdir", "/tmp/lo-work", tmp_in], timeout=120, check=True)
+                  if os.path.exists(tmp_pdf) and os.path.getsize(tmp_pdf) > 512:
+                      d = fitz.open(tmp_pdf)
+                      d.set_metadata({})
+                      d.save(out_pdf, garbage=3, deflate=True)
+                      d.close()
+                      added += 1
+              except Exception as e:
+                  print("SKIP", key, e)
+          print("CONVERTED_NEW:", added)
+          PY
+        env:
+          INPUT_REPO: ${{ inputs.repo }}
+      - name: Commit new preview PDFs
+        run: |
+          git config user.name "AIAADC Resource Sync"
+          git config user.email "noreply@users.noreply.github.com"
+          git add pdfs/
+          git diff --cached --quiet || (git commit -m "chore: auto-convert new PPT/Word preview PDFs" && git push origin main)
